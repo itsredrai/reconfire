@@ -15,6 +15,7 @@ import (
 	"github.com/itsredrai/reconfire/internal/fingerprint"
 	"github.com/itsredrai/reconfire/internal/ports"
 	"github.com/itsredrai/reconfire/internal/report"
+	"github.com/itsredrai/reconfire/internal/scope"
 	"github.com/itsredrai/reconfire/internal/subdomains"
 )
 
@@ -36,6 +37,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: reconfire -t <domain> [-o report.md]")
 		os.Exit(2)
 	}
+
+	target, err := scope.Normalize(f.target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "reconfire:", err)
+		os.Exit(2)
+	}
+	f.target = target
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
