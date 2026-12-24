@@ -1,38 +1,58 @@
 package crawl
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
-	"fmt"
+	"html"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/itsredrai/reconfire/internal/fingerprint"
+	"github.com/itsredrai/reconfire/internal/pool"
+	"github.com/itsredrai/reconfire/internal/scope"
+	"github.com/itsredrai/reconfire/internal/text"
 )
 
+const (
+	maxBody      = 512 << 10
+	maxHeaders   = 64 << 10
+	maxText      = 200
+	maxRedirects = 3
+)
+
+var titleTag = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+
 type Probe struct {
-	URL       string
-	Host      string
-	Status    int
-	Title     string
-	Server    string
-	TLS       string
-	BodyHash  string
-	Length    int
-	Latency   time.Duration
-	Headers   map[string]string
-	Tech      []string
-	RedirTo   string
-	Cert      string
-	Reachable bool
+	URL          string            `json:"url"`
+	FinalURL     string            `json:"final_url,omitempty"`
+	Host         string            `json:"host"`
+	Status       int               `json:"status"`
+	Title        string            `json:"title,omitempty"`
+	Server       string            `json:"server,omitempty"`
+	RedirectsTo  string            `json:"redirects_to,omitempty"`
+	Tech         []string          `json:"tech"`
+	TLS          string            `json:"tls,omitempty"`
+	Cert         string            `json:"certificate,omitempty"`
+	CertExpires  *time.Time        `json:"certificate_expires,omitempty"`
+	CertMismatch bool              `json:"certificate_mismatch,omitempty"`
+	Length       int               `json:"length"`
+	LatencyMS    int64             `json:"latency_ms"`
+	Headers      map[string]string `json:"headers"`
 }
 
 type Options struct {
 	Concurrent    int
 	Timeout       time.Duration
+	UserAgent     string
+	AllowPrivate  bool
 	Fingerprinter *fingerprint.Engine
 }
 
@@ -40,119 +60,170 @@ func Run(ctx context.Context, hosts []string, opts Options) ([]Probe, error) {
 	if opts.Concurrent <= 0 {
 		opts.Concurrent = 16
 	}
-	if opts.Timeout == 0 {
+	if opts.Timeout <= 0 {
 		opts.Timeout = 8 * time.Second
 	}
-	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-		MaxIdleConnsPerHost: 32,
-		ForceAttemptHTTP2:   true,
-		IdleConnTimeout:     30 * time.Second,
-	}
-	client := &http.Client{
-		Transport: tr,
-		Timeout:   opts.Timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	transport := newTransport(opts)
 
-	out := make([]Probe, 0, len(hosts)*2)
-	mu := sync.Mutex{}
-	sem := make(chan struct{}, opts.Concurrent)
-	var wg sync.WaitGroup
-
-	for _, h := range hosts {
-		h := strings.TrimSpace(h)
-		if h == "" {
-			continue
+	schemes := []string{"https", "http"}
+	out := make([]Probe, 0, len(hosts))
+	var mu sync.Mutex
+	pool.Each(ctx, opts.Concurrent, len(hosts)*len(schemes), func(i int) {
+		p, err := fetch(ctx, transport, schemes[i%len(schemes)], hosts[i/len(schemes)], opts)
+		if err != nil {
+			return
 		}
-		for _, scheme := range []string{"https", "http"} {
-			scheme := scheme
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				p := fetch(ctx, client, scheme, h, opts.Fingerprinter)
-				if p.Reachable {
-					mu.Lock()
-					out = append(out, p)
-					mu.Unlock()
-				}
-			}()
-		}
-	}
-	wg.Wait()
-	return out, nil
+		mu.Lock()
+		out = append(out, p)
+		mu.Unlock()
+	})
+	slices.SortFunc(out, func(a, b Probe) int {
+		return cmp.Or(cmp.Compare(a.Host, b.Host), cmp.Compare(b.URL, a.URL))
+	})
+	return out, ctx.Err()
 }
 
-func fetch(ctx context.Context, client *http.Client, scheme, host string, fp *fingerprint.Engine) Probe {
-	url := fmt.Sprintf("%s://%s", scheme, host)
-	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return Probe{URL: url, Host: host}
+func newTransport(opts Options) *http.Transport {
+	var suites []uint16
+	for _, suite := range slices.Concat(tls.CipherSuites(), tls.InsecureCipherSuites()) {
+		suites = append(suites, suite.ID)
 	}
-	req.Header.Set("User-Agent", "reconfire/0.1 (+recon scanner)")
-	req.Header.Set("Accept", "text/html,*/*;q=0.8")
+	dial := scope.Dialer(opts.Timeout, opts.AllowPrivate)
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return dial(ctx, network, scope.Absolute(address))
+		},
+		TLSClientConfig:        &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS10, CipherSuites: suites},
+		TLSHandshakeTimeout:    opts.Timeout,
+		MaxResponseHeaderBytes: maxHeaders,
+		ForceAttemptHTTP2:      true,
+		DisableKeepAlives:      true,
+	}
+}
 
-	res, err := client.Do(req)
+func fetch(ctx context.Context, transport http.RoundTripper, scheme, host string, opts Options) (Probe, error) {
+	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+
+	at := &url.URL{Scheme: scheme, Host: host}
+	p := Probe{URL: at.String(), Host: host, Tech: []string{}}
+	start := time.Now()
+	for hop := 0; ; hop++ {
+		res, body, err := get(ctx, transport, at, opts.UserAgent)
+		if err != nil && hop == 0 {
+			return Probe{}, err
+		}
+		if err != nil {
+			break
+		}
+		if hop == 0 {
+			p.LatencyMS = time.Since(start).Milliseconds()
+		} else {
+			p.FinalURL = at.String()
+		}
+		p.read(at, res, body)
+		if opts.Fingerprinter != nil {
+			p.Tech = append(p.Tech, opts.Fingerprinter.Detect(res.Header, body, p.Title)...)
+		}
+		location, next := redirect(at, res)
+		p.RedirectsTo = short(location)
+		if next == nil || hop == maxRedirects {
+			break
+		}
+		at = next
+	}
+	slices.Sort(p.Tech)
+	p.Tech = slices.Compact(p.Tech)
+	return p, nil
+}
+
+func get(ctx context.Context, transport http.RoundTripper, at *url.URL, agent string) (*http.Response, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, at.String(), nil)
 	if err != nil {
-		return Probe{URL: url, Host: host}
+		return nil, nil, err
+	}
+	if agent != "" {
+		req.Header.Set("User-Agent", agent)
+	}
+	req.Header.Set("Accept", "text/html,*/*;q=0.8")
+	res, err := transport.RoundTrip(req)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, maxBody))
+	return res, body, nil
+}
 
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 512*1024))
-	p := Probe{
-		URL:       url,
-		Host:      host,
-		Status:    res.StatusCode,
-		Server:    res.Header.Get("Server"),
-		Length:    len(body),
-		Latency:   time.Since(start),
-		Headers:   flattenHeaders(res.Header),
-		Title:     extractTitle(string(body)),
-		Reachable: true,
+func (p *Probe) read(at *url.URL, res *http.Response, body []byte) {
+	p.Status = res.StatusCode
+	p.Title = extractTitle(body)
+	p.Server = short(res.Header.Get("Server"))
+	p.Length = len(body)
+	p.Headers = flattenHeaders(res.Header)
+	if res.TLS == nil {
+		return
 	}
-	if loc := res.Header.Get("Location"); loc != "" {
-		p.RedirTo = loc
+	p.TLS = tls.VersionName(res.TLS.Version)
+	if len(res.TLS.PeerCertificates) == 0 {
+		return
 	}
-	if res.TLS != nil {
-		p.TLS = res.TLS.NegotiatedProtocol
-		if len(res.TLS.PeerCertificates) > 0 {
-			p.Cert = res.TLS.PeerCertificates[0].Subject.CommonName
-		}
+	leaf := res.TLS.PeerCertificates[0]
+	p.Cert = short(leaf.Subject.CommonName)
+	p.CertExpires = expiry(leaf.NotAfter)
+	p.CertMismatch = leaf.VerifyHostname(at.Hostname()) != nil
+}
+
+func redirect(at *url.URL, res *http.Response) (string, *url.URL) {
+	location := res.Header.Get("Location")
+	if res.StatusCode < 300 || res.StatusCode > 399 || location == "" {
+		return "", nil
 	}
-	if fp != nil {
-		p.Tech = fp.Detect(res.Header, body, p.Title)
+	next, err := at.Parse(location)
+	if err != nil || !sameSite(at, next) {
+		return location, nil
 	}
-	return p
+	return location, next
+}
+
+func sameSite(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
+}
+
+func port(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Port()
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func expiry(t time.Time) *time.Time {
+	t = t.UTC()
+	if t.Year() < 0 || t.Year() > 9999 {
+		return nil
+	}
+	return &t
 }
 
 func flattenHeaders(h http.Header) map[string]string {
-	out := map[string]string{}
+	out := make(map[string]string, len(h))
 	for k, v := range h {
 		out[k] = strings.Join(v, ", ")
 	}
 	return out
 }
 
-func extractTitle(body string) string {
-	lo := strings.ToLower(body)
-	a := strings.Index(lo, "<title")
-	if a < 0 {
+func extractTitle(body []byte) string {
+	m := titleTag.FindSubmatch(body)
+	if m == nil {
 		return ""
 	}
-	c := strings.Index(lo[a:], ">")
-	if c < 0 {
-		return ""
-	}
-	rest := body[a+c+1:]
-	loRest := strings.ToLower(rest)
-	end := strings.Index(loRest, "</title>")
-	if end < 0 {
-		return ""
-	}
-	return strings.TrimSpace(rest[:end])
+	return short(html.UnescapeString(string(m[1])))
+}
+
+func short(s string) string {
+	return text.Truncate(text.Clean(s), maxText)
 }
