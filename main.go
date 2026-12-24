@@ -51,12 +51,15 @@ func main() {
 	run := report.NewRun(f.target)
 	run.Log("reconfire started against %s", f.target)
 
-	subs := stage(run, "subdomain enumeration", func() ([]string, error) {
-		return subdomains.Enumerate(ctx, f.target, subdomains.Options{
-			Concurrent: f.concurrent,
-			Timeout:    f.timeout,
-		})
+	found := stage(run, "subdomain enumeration", func() (subdomains.Result, error) {
+		return subdomains.Enumerate(ctx, f.target, subdomains.Options{Timeout: max(f.timeout, 30*time.Second)})
 	})
+	for _, s := range found.Sources {
+		if s.Err != nil {
+			run.Log("  %s failed: %v", s.Name, s.Err)
+		}
+	}
+	subs := found.Hosts
 	run.Subdomains = subs
 	run.Log("found %d unique hostnames", len(subs))
 

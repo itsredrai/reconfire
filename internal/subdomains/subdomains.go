@@ -1,134 +1,245 @@
 package subdomains
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
-	"sort"
+	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/itsredrai/reconfire/internal/scope"
+	"github.com/itsredrai/reconfire/internal/text"
 )
 
+const (
+	attempts     = 2
+	maxRedirects = 3
+	maxBody      = 64 << 20
+	maxHeaders   = 1 << 20
+)
+
+var ErrNoSource = errors.New("every source failed")
+
 type Options struct {
-	Concurrent int
-	Timeout    time.Duration
+	Timeout   time.Duration
+	RetryWait time.Duration
+	UserAgent string
+	Sources   []Source
 }
 
-type source func(ctx context.Context, target string, client *http.Client) ([]string, error)
+type Source struct {
+	Name  string
+	URL   string
+	Parse func(r io.Reader, add func(string)) error
+}
 
-func Enumerate(ctx context.Context, target string, opts Options) ([]string, error) {
-	if opts.Timeout == 0 {
-		opts.Timeout = 12 * time.Second
+type SourceResult struct {
+	Name  string
+	Found int
+	Err   error
+}
+
+type Result struct {
+	Hosts   []string
+	Sources []SourceResult
+}
+
+func DefaultSources() []Source {
+	return []Source{
+		{Name: "crt.sh", URL: "https://crt.sh/?q=%%25.%s&output=json", Parse: parseCrtSh},
+		{Name: "hackertarget", URL: "https://api.hackertarget.com/hostsearch/?q=%s", Parse: parseHackertarget},
+		{Name: "wayback", URL: "https://web.archive.org/cdx/search/cdx?url=*.%s&output=json&fl=original&collapse=urlkey&limit=50000", Parse: parseWayback},
 	}
-	client := &http.Client{Timeout: opts.Timeout}
+}
 
-	sources := []source{
-		crtSh,
-		hackertarget,
-		wayback,
+func Enumerate(ctx context.Context, target string, opts Options) (Result, error) {
+	if opts.Timeout <= 0 {
+		opts.Timeout = 30 * time.Second
 	}
+	if opts.RetryWait <= 0 {
+		opts.RetryWait = 2 * time.Second
+	}
+	if opts.Sources == nil {
+		opts.Sources = DefaultSources()
+	}
+	client := newClient(opts.Timeout)
 
-	seen := map[string]struct{}{}
-	results := make(chan []string, len(sources))
-	for _, src := range sources {
-		s := src
+	found := make([]map[string]struct{}, len(opts.Sources))
+	result := Result{Sources: make([]SourceResult, len(opts.Sources))}
+	var wg sync.WaitGroup
+	for i, src := range opts.Sources {
+		wg.Add(1)
 		go func() {
-			vals, _ := s(ctx, target, client)
-			results <- vals
+			defer wg.Done()
+			own := map[string]struct{}{}
+			err := query(ctx, client, src, target, opts, func(raw string) {
+				if host, ok := scope.Clean(raw, target); ok {
+					own[host] = struct{}{}
+				}
+			})
+			found[i] = own
+			result.Sources[i] = SourceResult{Name: src.Name, Found: len(own), Err: err}
 		}()
 	}
-	for i := 0; i < len(sources); i++ {
-		for _, h := range <-results {
-			h = strings.ToLower(strings.TrimPrefix(h, "*."))
-			h = strings.TrimSpace(h)
-			if h == "" || h == target {
-				continue
+	wg.Wait()
+
+	all := map[string]struct{}{}
+	for _, own := range found {
+		maps.Copy(all, own)
+	}
+	result.Hosts = append([]string{}, slices.Sorted(maps.Keys(all))...)
+
+	failed := func(s SourceResult) bool { return s.Err != nil }
+	if len(all) == 0 && !slices.ContainsFunc(result.Sources, func(s SourceResult) bool { return !failed(s) }) {
+		return result, ErrNoSource
+	}
+	return result, nil
+}
+
+func newClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = scope.Dialer(timeout, true)
+	transport.TLSHandshakeTimeout = timeout
+	transport.MaxResponseHeaderBytes = maxHeaders
+	transport.DisableKeepAlives = true
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			first := via[0].URL
+			if len(via) > maxRedirects || req.URL.Scheme != first.Scheme || req.URL.Host != first.Host {
+				return http.ErrUseLastResponse
 			}
-			if !strings.HasSuffix(h, "."+target) && h != target {
-				continue
+			return nil
+		},
+	}
+}
+
+func query(ctx context.Context, client *http.Client, src Source, target string, opts Options, add func(string)) error {
+	var err error
+	for attempt := range attempts {
+		if attempt > 0 {
+			select {
+			case <-time.After(opts.RetryWait):
+			case <-ctx.Done():
+				return ctx.Err()
 			}
-			seen[h] = struct{}{}
+		}
+		var retry bool
+		retry, err = fetch(ctx, client, src, target, opts.UserAgent, add)
+		if err == nil || !retry {
+			break
 		}
 	}
-
-	out := make([]string, 0, len(seen))
-	for h := range seen {
-		out = append(out, h)
-	}
-	sort.Strings(out)
-	return out, nil
+	return err
 }
 
-func crtSh(ctx context.Context, target string, client *http.Client) ([]string, error) {
-	url := fmt.Sprintf("https://crt.sh/?q=%%25.%s&output=json", target)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	req.Header.Set("User-Agent", "reconfire/0.1")
+func fetch(ctx context.Context, client *http.Client, src Source, target, agent string, add func(string)) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(src.URL, url.QueryEscape(target)), nil)
+	if err != nil {
+		return false, err
+	}
+	if agent != "" {
+		req.Header.Set("User-Agent", agent)
+	}
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		var failed *url.Error
+		if errors.As(err, &failed) {
+			if failed.Timeout() {
+				return false, fmt.Errorf("no answer in %s", client.Timeout)
+			}
+			err = failed.Err
+		}
+		return true, err
 	}
 	defer res.Body.Close()
-	var entries []struct {
-		NameValue string `json:"name_value"`
+	if res.StatusCode != http.StatusOK {
+		return res.StatusCode >= 500, fmt.Errorf("status %d %s", res.StatusCode, http.StatusText(res.StatusCode))
 	}
-	if err := json.NewDecoder(res.Body).Decode(&entries); err != nil {
-		return nil, err
-	}
-	out := []string{}
-	for _, e := range entries {
-		for _, line := range strings.Split(e.NameValue, "\n") {
-			out = append(out, strings.TrimSpace(line))
-		}
-	}
-	return out, nil
+	return false, src.Parse(io.LimitReader(res.Body, maxBody), add)
 }
 
-func hackertarget(ctx context.Context, target string, client *http.Client) ([]string, error) {
-	url := fmt.Sprintf("https://api.hackertarget.com/hostsearch/?q=%s", target)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	req.Header.Set("User-Agent", "reconfire/0.1")
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, err
+func parseCrtSh(r io.Reader, add func(string)) error {
+	type entry struct {
+		CommonName string `json:"common_name"`
+		NameValue  string `json:"name_value"`
 	}
-	defer res.Body.Close()
-	buf := make([]byte, 1<<20)
-	n, _ := res.Body.Read(buf)
-	out := []string{}
-	for _, ln := range strings.Split(string(buf[:n]), "\n") {
-		parts := strings.SplitN(ln, ",", 2)
-		if len(parts) > 0 && parts[0] != "" {
-			out = append(out, parts[0])
+	return decodeArray(r, func(e entry) {
+		add(e.CommonName)
+		for rest, more := e.NameValue, true; more; {
+			var name string
+			name, rest, more = strings.Cut(rest, "\n")
+			add(name)
 		}
-	}
-	return out, nil
+	})
 }
 
-func wayback(ctx context.Context, target string, client *http.Client) ([]string, error) {
-	url := fmt.Sprintf("https://web.archive.org/cdx/search/cdx?url=*.%s&output=json&fl=original&collapse=urlkey", target)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	req.Header.Set("User-Agent", "reconfire/0.1")
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	var rows [][]string
-	if err := json.NewDecoder(res.Body).Decode(&rows); err != nil {
-		return nil, err
-	}
-	out := []string{}
-	for i, r := range rows {
-		if i == 0 || len(r) == 0 {
-			continue
+func parseHackertarget(r io.Reader, add func(string)) error {
+	var message string
+	found := false
+	lines := bufio.NewScanner(r)
+	for lines.Scan() {
+		host, _, ok := strings.Cut(lines.Text(), ",")
+		if ok {
+			add(host)
+			found = true
+		} else if message == "" {
+			message = text.Truncate(text.Clean(host), 80)
 		}
-		u := r[0]
-		u = strings.TrimPrefix(u, "http://")
-		u = strings.TrimPrefix(u, "https://")
-		host := strings.Split(u, "/")[0]
-		host = strings.Split(host, ":")[0]
-		out = append(out, host)
 	}
-	return out, nil
+	if err := lines.Err(); err != nil {
+		return err
+	}
+	if !found && message != "" {
+		return errors.New(message)
+	}
+	return nil
+}
+
+func parseWayback(r io.Reader, add func(string)) error {
+	return decodeArray(r, func(row []string) {
+		if len(row) > 0 {
+			add(hostOf(row[0]))
+		}
+	})
+}
+
+func hostOf(address string) string {
+	_, rest, ok := strings.Cut(address, "://")
+	if !ok {
+		return ""
+	}
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		rest = rest[:end]
+	}
+	host, _, _ := strings.Cut(rest[strings.LastIndex(rest, "@")+1:], ":")
+	return host
+}
+
+func decodeArray[T any](r io.Reader, each func(T)) error {
+	dec := json.NewDecoder(r)
+	if _, err := dec.Token(); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	for dec.More() {
+		var item T
+		if err := dec.Decode(&item); err != nil {
+			return err
+		}
+		each(item)
+	}
+	_, err := dec.Token()
+	return err
 }
