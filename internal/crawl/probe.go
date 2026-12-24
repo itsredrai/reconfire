@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hautry/reconfire/internal/fingerprint"
+	"github.com/itsredrai/reconfire/internal/fingerprint"
 )
 
 type Probe struct {

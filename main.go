@@ -10,12 +10,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hautry/reconfire/internal/crawl"
-	"github.com/hautry/reconfire/internal/cve"
-	"github.com/hautry/reconfire/internal/fingerprint"
-	"github.com/hautry/reconfire/internal/ports"
-	"github.com/hautry/reconfire/internal/report"
-	"github.com/hautry/reconfire/internal/subdomains"
+	"github.com/itsredrai/reconfire/internal/crawl"
+	"github.com/itsredrai/reconfire/internal/cve"
+	"github.com/itsredrai/reconfire/internal/fingerprint"
+	"github.com/itsredrai/reconfire/internal/ports"
+	"github.com/itsredrai/reconfire/internal/report"
+	"github.com/itsredrai/reconfire/internal/subdomains"
 )
 
 type flags struct {
@@ -57,8 +57,8 @@ func main() {
 	if !f.skipProbe {
 		probes := stage(run, "http probing & tech fingerprint", func() ([]crawl.Probe, error) {
 			return crawl.Run(ctx, hosts, crawl.Options{
-				Concurrent: f.concurrent,
-				Timeout:    f.timeout,
+				Concurrent:    f.concurrent,
+				Timeout:       f.timeout,
 				Fingerprinter: fingerprint.Default(),
 			})
 		})

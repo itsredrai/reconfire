@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hautry/reconfire/internal/crawl"
-	"github.com/hautry/reconfire/internal/cve"
-	"github.com/hautry/reconfire/internal/ports"
+	"github.com/itsredrai/reconfire/internal/crawl"
+	"github.com/itsredrai/reconfire/internal/cve"
+	"github.com/itsredrai/reconfire/internal/ports"
 )
 
 type Run struct {

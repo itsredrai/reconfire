@@ -4,16 +4,16 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/hautry/reconfire/internal/crawl"
+	"github.com/itsredrai/reconfire/internal/crawl"
 )
 
 type Finding struct {
-	Host        string
-	Tech        string
-	Severity    string
-	ID          string
-	Summary     string
-	Mitigation  string
+	Host       string
+	Tech       string
+	Severity   string
+	ID         string
+	Summary    string
+	Mitigation string
 }
 
 type rule struct {
