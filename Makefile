@@ -1,10 +1,12 @@
-BINARY := reconfire
-PKG    := ./...
+BINARY  := reconfire
+PKG     := ./...
+VERSION := $(shell git describe --tags --always --dirty 2>/dev/null)
+LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: build run test lint tidy clean install fmt vet
+.PHONY: build run test lint fmt tidy install clean
 
 build:
-	go build -trimpath -ldflags "-s -w" -o bin/$(BINARY) .
+	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY) .
 
 run: build
 	./bin/$(BINARY) -t $(TARGET)
@@ -14,19 +16,16 @@ test:
 
 lint:
 	go vet $(PKG)
-	gofmt -l . | tee /dev/stderr | xargs -I {} test -z "{}"
+	test -z "$$(gofmt -l . | tee /dev/stderr)"
 
 fmt:
 	gofmt -w .
 
-vet:
-	go vet $(PKG)
-
 tidy:
 	go mod tidy
 
-install: build
-	install -m 0755 bin/$(BINARY) $(GOPATH)/bin/$(BINARY)
+install:
+	go install -trimpath -ldflags "$(LDFLAGS)" .
 
 clean:
 	rm -rf bin/

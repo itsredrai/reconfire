@@ -1,4 +1,6 @@
 bin/
+/reconfire
+/reconfire.exe
 *.test
 *.out
 report.md
