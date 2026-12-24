@@ -106,10 +106,10 @@ func main() {
 	}
 
 	if !f.skipCVE {
-		run.Log("matching findings against CVE database")
-		matches := cve.Match(run.Probes)
+		run.Log("matching findings")
+		matches := cve.Match(run.Probes, run.Ports, time.Now())
 		run.CVEs = matches
-		run.Log("flagged %d potential CVEs", len(matches))
+		run.Log("findings: %d", len(matches))
 	}
 
 	if err := report.Write(run, f.out); err != nil {
