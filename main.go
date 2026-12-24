@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
-	"strings"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -19,131 +21,227 @@ import (
 	"github.com/itsredrai/reconfire/internal/subdomains"
 )
 
-type flags struct {
-	target     string
-	out        string
-	concurrent int
-	timeout    time.Duration
-	ports      string
-	skipPorts  bool
-	skipProbe  bool
-	skipCVE    bool
-	verbose    bool
+const (
+	exitError       = 1
+	exitUsage       = 2
+	exitInterrupted = 130
+
+	sourceTimeout = 30 * time.Second
+	portTimeout   = 1500 * time.Millisecond
+	portsPerProbe = 4
+)
+
+var version string
+
+type config struct {
+	target       string
+	out          string
+	json         string
+	concurrent   int
+	timeout      time.Duration
+	ports        []int
+	skipPorts    bool
+	skipProbe    bool
+	skipFindings bool
+	allowPrivate bool
+	verbose      bool
+	showVersion  bool
 }
 
 func main() {
-	f := parseFlags()
-	if f.target == "" {
-		fmt.Fprintln(os.Stderr, "usage: reconfire -t <domain> [-o report.md]")
-		os.Exit(2)
-	}
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	target, err := scope.Normalize(f.target)
+func run(args []string, stdout, stderr io.Writer) int {
+	cfg, err := parse(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reconfire:", err)
-		os.Exit(2)
+		fmt.Fprintln(stderr, "reconfire:", err)
+		return exitUsage
 	}
-	f.target = target
+	if cfg.showVersion {
+		fmt.Fprintln(stdout, "reconfire", buildVersion())
+		return 0
+	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
 
-	run := report.NewRun(f.target)
-	run.Log("reconfire started against %s", f.target)
+	r := report.NewRun(cfg.target, stderr)
+	scan(ctx, cfg, r)
+	interrupted := ctx.Err() != nil
+	if interrupted {
+		r.Log("interrupted, the report is partial")
+	}
+	r.FinishedAt = time.Now()
 
-	found := stage(run, "subdomain enumeration", func() (subdomains.Result, error) {
-		return subdomains.Enumerate(ctx, f.target, subdomains.Options{Timeout: max(f.timeout, 30*time.Second)})
+	outputs := []struct {
+		path   string
+		render func(io.Writer) error
+	}{{cfg.out, r.Markdown}, {cfg.json, r.JSON}}
+	summary, code := stdout, 0
+	if interrupted {
+		code = exitInterrupted
+	}
+	for _, o := range outputs {
+		if o.path == "" {
+			continue
+		}
+		if err := report.Save(o.path, stdout, o.render); err != nil {
+			fmt.Fprintln(stderr, "reconfire:", err)
+			code = exitError
+		}
+		if o.path == "-" {
+			summary = stderr
+		}
+	}
+	r.Summary(summary)
+	return code
+}
+
+func scan(ctx context.Context, cfg config, r *report.Run) {
+	agent := "reconfire/" + buildVersion()
+
+	found := stage(ctx, r, &r.Stages.Subdomains, "subdomain enumeration", func() (subdomains.Result, error) {
+		return subdomains.Enumerate(ctx, cfg.target, subdomains.Options{
+			Timeout:   max(cfg.timeout, sourceTimeout),
+			UserAgent: agent,
+		})
 	})
 	for _, s := range found.Sources {
 		if s.Err != nil {
-			run.Log("  %s failed: %v", s.Name, s.Err)
+			r.Log("  %s failed: %v", s.Name, s.Err)
+		} else if cfg.verbose {
+			r.Log("  %s: %d hostnames", s.Name, s.Found)
 		}
 	}
-	subs := found.Hosts
-	run.Subdomains = subs
-	run.Log("found %d unique hostnames", len(subs))
+	if found.Hosts != nil {
+		r.Subdomains = found.Hosts
+	}
+	r.Log("found %d unique hostnames", len(r.Subdomains))
+	hosts := append([]string{cfg.target}, r.Subdomains...)
 
-	hosts := append([]string{f.target}, subs...)
-
-	if !f.skipProbe {
-		probes := stage(run, "http probing & tech fingerprint", func() ([]crawl.Probe, error) {
+	if !cfg.skipProbe {
+		r.Probes = stage(ctx, r, &r.Stages.Probes, "http probing and tech fingerprint", func() ([]crawl.Probe, error) {
 			return crawl.Run(ctx, hosts, crawl.Options{
-				Concurrent:    f.concurrent,
-				Timeout:       f.timeout,
+				Concurrent:    cfg.concurrent,
+				Timeout:       cfg.timeout,
+				UserAgent:     agent,
+				AllowPrivate:  cfg.allowPrivate,
 				Fingerprinter: fingerprint.Default(),
 			})
 		})
-		run.Probes = probes
-		alive := 0
-		for _, p := range probes {
-			if p.Status > 0 {
-				alive++
-			}
-		}
-		run.Log("alive: %d/%d", alive, len(hosts))
+		r.Log("alive: %d of %d hosts", r.Alive(), len(hosts))
 	}
 
-	if !f.skipPorts {
-		topPorts := ports.Top100()
-		if f.ports != "" {
-			if topPorts, err = ports.ParseList(f.ports); err != nil {
-				fmt.Fprintln(os.Stderr, "reconfire:", err)
-				os.Exit(2)
-			}
-		}
-		findings := stage(run, "port scan", func() ([]ports.HostScan, error) {
-			return ports.ScanMany(ctx, hosts, topPorts, ports.Options{
-				Concurrent: f.concurrent * 4,
-				Timeout:    1500 * time.Millisecond,
+	if !cfg.skipPorts {
+		r.Ports = stage(ctx, r, &r.Stages.Ports, "port scan", func() ([]ports.HostScan, error) {
+			return ports.ScanMany(ctx, hosts, cfg.ports, ports.Options{
+				Concurrent:   cfg.concurrent * portsPerProbe,
+				Timeout:      portTimeout,
+				AllowPrivate: cfg.allowPrivate,
 			})
 		})
-		run.Ports = findings
-		open := 0
-		for _, h := range findings {
-			open += len(h.Open)
+		skipped := 0
+		for _, h := range r.Ports {
+			if h.Addr == "" {
+				skipped++
+			}
+			if h.Note != "" && (h.Addr != "" || cfg.verbose) {
+				r.Log("  %s: %s", h.Host, h.Note)
+			}
 		}
-		run.Log("open ports: %d", open)
+		r.Log("open ports: %d, hosts skipped: %d", r.OpenPorts(), skipped)
 	}
 
-	if !f.skipCVE {
-		run.Log("matching findings")
-		matches := cve.Match(run.Probes, run.Ports, time.Now())
-		run.CVEs = matches
-		run.Log("findings: %d", len(matches))
+	if !cfg.skipFindings && !(cfg.skipProbe && cfg.skipPorts) {
+		r.Stages.Findings = report.Done
+		if ctx.Err() != nil {
+			r.Stages.Findings = report.Interrupted
+		}
+		r.Findings = cve.Match(r.Probes, r.Ports, time.Now())
+		r.Log("findings: %d", len(r.Findings))
 	}
-
-	if err := report.Write(run, f.out); err != nil {
-		fmt.Fprintln(os.Stderr, "report:", err)
-		os.Exit(1)
-	}
-	run.Log("report written: %s", f.out)
-	report.Summary(run, os.Stdout)
 }
 
-func stage[T any](r *report.Run, name string, fn func() (T, error)) T {
+func stage[T any](ctx context.Context, r *report.Run, state *report.State, name string, fn func() (T, error)) T {
 	start := time.Now()
 	r.Log("→ %s", name)
 	v, err := fn()
-	if err != nil {
+	switch {
+	case ctx.Err() != nil:
+		*state = report.Interrupted
+		r.Log("✗ %s: interrupted", name)
+	case err != nil:
+		*state = report.Failed
 		r.Log("✗ %s: %v", name, err)
-		return v
+	default:
+		*state = report.Done
+		r.Log("✓ %s (%s)", name, time.Since(start).Round(time.Millisecond))
 	}
-	r.Log("✓ %s (%s)", name, time.Since(start).Round(time.Millisecond))
 	return v
 }
 
-func parseFlags() flags {
-	var f flags
-	flag.StringVar(&f.target, "t", "", "target apex domain (example.com)")
-	flag.StringVar(&f.out, "o", "report.md", "output markdown report path")
-	flag.IntVar(&f.concurrent, "c", 24, "concurrency level for HTTP/DNS work")
-	flag.DurationVar(&f.timeout, "timeout", 8*time.Second, "per-request timeout")
-	flag.StringVar(&f.ports, "ports", "", "comma-separated port list (default: top 100)")
-	flag.BoolVar(&f.skipPorts, "no-ports", false, "skip port scanning")
-	flag.BoolVar(&f.skipProbe, "no-probe", false, "skip HTTP probing")
-	flag.BoolVar(&f.skipCVE, "no-cve", false, "skip CVE matching")
-	flag.BoolVar(&f.verbose, "v", false, "verbose logging")
-	flag.Parse()
-	f.target = strings.TrimSpace(strings.ToLower(f.target))
-	return f
+func parse(args []string, stderr io.Writer) (config, error) {
+	var cfg config
+	var portList string
+	fs := flag.NewFlagSet("reconfire", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&cfg.target, "t", "", "target apex domain (example.com)")
+	fs.StringVar(&cfg.out, "o", "report.md", "Markdown report path, - for stdout, empty for none")
+	fs.StringVar(&cfg.json, "json", "", "JSON report path, - for stdout")
+	fs.IntVar(&cfg.concurrent, "c", 24, "concurrent HTTP probes")
+	fs.DurationVar(&cfg.timeout, "timeout", 8*time.Second, "time limit for one probe with its redirects")
+	fs.StringVar(&portList, "ports", "", "ports to scan, for example 22,80,8080-8090 (default: 100 common ports)")
+	fs.BoolVar(&cfg.skipPorts, "no-ports", false, "skip the port scan")
+	fs.BoolVar(&cfg.skipProbe, "no-probe", false, "skip HTTP probing")
+	fs.BoolVar(&cfg.skipFindings, "no-cve", false, "skip finding matching")
+	fs.BoolVar(&cfg.allowPrivate, "private", false, "also scan names that resolve to private addresses")
+	fs.BoolVar(&cfg.verbose, "v", false, "verbose log")
+	fs.BoolVar(&cfg.showVersion, "version", false, "print the version and exit")
+	if err := fs.Parse(args); err != nil {
+		return cfg, err
+	}
+	if cfg.showVersion {
+		return cfg, nil
+	}
+	if fs.NArg() > 0 {
+		return cfg, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if cfg.target == "" {
+		return cfg, errors.New("no target, use -t example.com")
+	}
+	var err error
+	if cfg.target, err = scope.Normalize(cfg.target); err != nil {
+		return cfg, err
+	}
+	if cfg.concurrent < 1 {
+		return cfg, errors.New("-c must be at least 1")
+	}
+	if cfg.timeout <= 0 {
+		return cfg, errors.New("-timeout must be positive")
+	}
+	if cfg.out != "" && cfg.out == cfg.json {
+		return cfg, errors.New("-o and -json point to the same place")
+	}
+	cfg.ports = ports.Top100()
+	if portList != "" {
+		if cfg.ports, err = ports.ParseList(portList); err != nil {
+			return cfg, err
+		}
+	}
+	return cfg, nil
+}
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
 }

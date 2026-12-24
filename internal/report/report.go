@@ -1,10 +1,13 @@
 package report
 
 import (
+	"bytes"
+	"cmp"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -12,141 +15,197 @@ import (
 	"github.com/itsredrai/reconfire/internal/crawl"
 	"github.com/itsredrai/reconfire/internal/cve"
 	"github.com/itsredrai/reconfire/internal/ports"
+	"github.com/itsredrai/reconfire/internal/text"
 )
 
-type Run struct {
-	Target     string
-	StartedAt  time.Time
-	Subdomains []string
-	Probes     []crawl.Probe
-	Ports      []ports.HostScan
-	CVEs       []cve.Finding
-	Lines      []string
-	mu         sync.Mutex
+const maxLine = 500
+
+type State string
+
+const (
+	Done        State = "done"
+	Skipped     State = "skipped"
+	Failed      State = "failed"
+	Interrupted State = "interrupted"
+)
+
+type Stages struct {
+	Subdomains State `json:"subdomains"`
+	Probes     State `json:"probes"`
+	Ports      State `json:"ports"`
+	Findings   State `json:"findings"`
 }
 
-func NewRun(target string) *Run {
-	return &Run{Target: target, StartedAt: time.Now()}
+type Run struct {
+	Target     string           `json:"target"`
+	StartedAt  time.Time        `json:"started_at"`
+	FinishedAt time.Time        `json:"finished_at"`
+	Stages     Stages           `json:"stages"`
+	Subdomains []string         `json:"subdomains"`
+	Probes     []crawl.Probe    `json:"probes"`
+	Ports      []ports.HostScan `json:"ports"`
+	Findings   []cve.Finding    `json:"findings"`
+	Lines      []string         `json:"log"`
+
+	mu  sync.Mutex
+	log io.Writer
+}
+
+func NewRun(target string, log io.Writer) *Run {
+	return &Run{
+		Target:     target,
+		StartedAt:  time.Now(),
+		Stages:     Stages{Skipped, Skipped, Skipped, Skipped},
+		Subdomains: []string{},
+		Probes:     []crawl.Probe{},
+		Ports:      []ports.HostScan{},
+		Findings:   []cve.Finding{},
+		log:        log,
+	}
 }
 
 func (r *Run) Log(format string, a ...any) {
+	line := strings.ReplaceAll(fmt.Sprintf(format, a...), "\n", "; ")
+	line = time.Now().Format(time.TimeOnly) + " " + text.Truncate(text.Printable(line), maxLine)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	line := fmt.Sprintf("%s %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, a...))
 	r.Lines = append(r.Lines, line)
-	fmt.Fprintln(os.Stderr, line)
+	fmt.Fprintln(r.log, line)
 }
 
-func Write(r *Run, path string) error {
-	if path == "" {
-		return nil
+func (r *Run) Alive() int {
+	hosts := map[string]struct{}{}
+	for _, p := range r.Probes {
+		hosts[p.Host] = struct{}{}
 	}
-	f, err := os.Create(path)
-	if err != nil {
+	return len(hosts)
+}
+
+func (r *Run) OpenPorts() int {
+	n := 0
+	for _, h := range r.Ports {
+		n += len(h.Open)
+	}
+	return n
+}
+
+func Save(path string, stdout io.Writer, render func(io.Writer) error) error {
+	var buf bytes.Buffer
+	if err := render(&buf); err != nil {
 		return err
 	}
-	defer f.Close()
+	if path == "-" {
+		_, err := stdout.Write(buf.Bytes())
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
 
-	fmt.Fprintf(f, "# Reconfire report — %s\n\n", r.Target)
-	fmt.Fprintf(f, "Started: %s · duration: %s\n\n", r.StartedAt.Format(time.RFC3339), time.Since(r.StartedAt).Round(time.Second))
+func (r *Run) JSON(w io.Writer) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(r)
+}
 
-	fmt.Fprintln(f, "## Subdomains")
-	if len(r.Subdomains) == 0 {
-		fmt.Fprintln(f, "_none discovered_")
-	} else {
-		for _, s := range r.Subdomains {
-			fmt.Fprintf(f, "- `%s`\n", s)
+func (r *Run) Markdown(w io.Writer) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Reconfire report: %s\n\n", r.Target)
+	fmt.Fprintf(&b, "Started %s, took %s.\n\n", r.StartedAt.Format(time.RFC3339), r.FinishedAt.Sub(r.StartedAt).Round(time.Second))
+
+	b.WriteString("## Findings\n\n" + r.Stages.Findings.note(len(r.Findings), "none"))
+	if len(r.Findings) > 0 {
+		table(&b, "Severity", "Host", "ID", "Summary", "Evidence", "Mitigation")
+		for _, f := range r.Findings {
+			row(&b, f.Severity, f.Host, f.ID, f.Summary, f.Evidence, f.Mitigation)
 		}
 	}
-	fmt.Fprintln(f)
 
-	fmt.Fprintln(f, "## HTTP probes")
-	if len(r.Probes) == 0 {
-		fmt.Fprintln(f, "_no live HTTP services_")
-	} else {
-		fmt.Fprintln(f, "| URL | Status | Server | Tech | Title |")
-		fmt.Fprintln(f, "|---|---|---|---|---|")
-		ps := append([]crawl.Probe{}, r.Probes...)
-		sort.Slice(ps, func(i, j int) bool { return ps[i].URL < ps[j].URL })
-		for _, p := range ps {
-			fmt.Fprintf(f, "| %s | %d | %s | %s | %s |\n", p.URL, p.Status, esc(p.Server), strings.Join(p.Tech, ", "), esc(p.Title))
+	b.WriteString("\n## HTTP probes\n\n" + r.Stages.Probes.note(len(r.Probes), "no live HTTP services"))
+	if len(r.Probes) > 0 {
+		table(&b, "URL", "Status", "Leads to", "Server", "TLS", "Tech", "Title")
+		for _, p := range r.Probes {
+			row(&b, p.URL, fmt.Sprint(p.Status), cmp.Or(p.RedirectsTo, p.FinalURL), p.Server, p.TLS, strings.Join(p.Tech, ", "), p.Title)
 		}
 	}
-	fmt.Fprintln(f)
 
-	fmt.Fprintln(f, "## Open ports")
-	for _, h := range r.Ports {
-		if len(h.Open) == 0 {
-			continue
-		}
-		fmt.Fprintf(f, "### %s\n\n", h.Host)
-		fmt.Fprintln(f, "| Port | Service | Banner |")
-		fmt.Fprintln(f, "|---|---|---|")
-		for _, p := range h.Open {
-			fmt.Fprintf(f, "| %d | %s | %s |\n", p.Port, p.Service, esc(truncate(p.Banner, 80)))
-		}
-		fmt.Fprintln(f)
-	}
-
-	fmt.Fprintln(f, "## Findings")
-	if len(r.CVEs) == 0 {
-		fmt.Fprintln(f, "_no findings_")
-	} else {
-		sort.Slice(r.CVEs, func(i, j int) bool { return severityRank(r.CVEs[i].Severity) > severityRank(r.CVEs[j].Severity) })
-		fmt.Fprintln(f, "| Severity | Host | ID | Summary | Mitigation |")
-		fmt.Fprintln(f, "|---|---|---|---|---|")
-		for _, c := range r.CVEs {
-			fmt.Fprintf(f, "| %s | %s | %s | %s | %s |\n", c.Severity, c.Host, c.ID, esc(c.Summary), esc(c.Mitigation))
+	b.WriteString("\n## Open ports\n\n" + r.Stages.Ports.note(r.OpenPorts(), "none"))
+	if r.OpenPorts() > 0 {
+		table(&b, "Host", "Address", "Port", "Service", "Banner")
+		for _, h := range r.Ports {
+			if h.Note != "" && len(h.Open) > 0 {
+				row(&b, h.Host, h.Addr, "", "", h.Note)
+				continue
+			}
+			for _, p := range h.Open {
+				row(&b, h.Host, h.Addr, fmt.Sprint(p.Port), p.Service, text.Truncate(p.Banner, 80))
+			}
 		}
 	}
-	fmt.Fprintln(f)
 
-	fmt.Fprintln(f, "## Log")
-	fmt.Fprintln(f, "```")
+	b.WriteString("\n## Subdomains\n\n" + r.Stages.Subdomains.note(len(r.Subdomains), "none discovered"))
+	for _, s := range r.Subdomains {
+		fmt.Fprintf(&b, "- `%s`\n", s)
+	}
+
+	b.WriteString("\n## Log\n\n```\n")
 	for _, l := range r.Lines {
-		fmt.Fprintln(f, l)
+		b.WriteString(strings.ReplaceAll(l, "```", "'''") + "\n")
 	}
-	fmt.Fprintln(f, "```")
-	return nil
+	b.WriteString("```\n")
+
+	_, err := io.WriteString(w, b.String())
+	return err
 }
 
-func Summary(r *Run, w io.Writer) {
-	open := 0
-	for _, h := range r.Ports {
-		open += len(h.Open)
-	}
-	fmt.Fprintf(w, "\nreconfire complete\n")
-	fmt.Fprintf(w, "  target:      %s\n", r.Target)
-	fmt.Fprintf(w, "  subdomains:  %d\n", len(r.Subdomains))
-	fmt.Fprintf(w, "  http alive:  %d\n", len(r.Probes))
-	fmt.Fprintf(w, "  open ports:  %d\n", open)
-	fmt.Fprintf(w, "  findings:    %d\n", len(r.CVEs))
+func (r *Run) Summary(w io.Writer) {
+	fmt.Fprintf(w, "\n  target:      %s\n", r.Target)
+	fmt.Fprintf(w, "  subdomains:  %s\n", r.Stages.Subdomains.count(len(r.Subdomains)))
+	fmt.Fprintf(w, "  http alive:  %s\n", r.Stages.Probes.count(r.Alive()))
+	fmt.Fprintf(w, "  open ports:  %s\n", r.Stages.Ports.count(r.OpenPorts()))
+	fmt.Fprintf(w, "  findings:    %s\n", r.Stages.Findings.count(len(r.Findings)))
 }
 
-func esc(s string) string {
-	s = strings.ReplaceAll(s, "|", "\\|")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return s
+func (s State) note(found int, none string) string {
+	switch {
+	case s == Skipped:
+		return "_skipped_\n"
+	case s == Failed:
+		return "_failed, see the log_\n"
+	case s == Interrupted:
+		return "_interrupted, the list is not complete_\n\n"
+	case found == 0:
+		return "_" + none + "_\n"
+	}
+	return ""
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+func (s State) count(found int) string {
+	switch s {
+	case Done:
+		return strconv.Itoa(found)
+	case Interrupted:
+		return fmt.Sprintf("%d (interrupted)", found)
 	}
-	return s[:n] + "…"
+	return string(s)
 }
 
-func severityRank(s string) int {
-	switch strings.ToLower(s) {
-	case "critical":
-		return 4
-	case "high":
-		return 3
-	case "medium":
-		return 2
-	case "low":
-		return 1
-	default:
-		return 0
+func table(b *strings.Builder, columns ...string) {
+	fmt.Fprintf(b, "| %s |\n|%s\n", strings.Join(columns, " | "), strings.Repeat("---|", len(columns)))
+}
+
+func row(b *strings.Builder, cells ...string) {
+	for i, c := range cells {
+		cells[i] = escape(c)
 	}
+	fmt.Fprintf(b, "| %s |\n", strings.Join(cells, " | "))
+}
+
+var markdown = strings.NewReplacer(
+	"\\", "\\\\", "|", "\\|", "`", "\\`", "*", "\\*", "_", "\\_", "~", "\\~",
+	"[", "\\[", "]", "\\]", "<", "&lt;", ">", "&gt;", "&", "&amp;",
+)
+
+func escape(s string) string {
+	return markdown.Replace(text.Clean(s))
 }
