@@ -86,7 +86,10 @@ func main() {
 	if !f.skipPorts {
 		topPorts := ports.Top100()
 		if f.ports != "" {
-			topPorts = ports.ParseList(f.ports)
+			if topPorts, err = ports.ParseList(f.ports); err != nil {
+				fmt.Fprintln(os.Stderr, "reconfire:", err)
+				os.Exit(2)
+			}
 		}
 		findings := stage(run, "port scan", func() ([]ports.HostScan, error) {
 			return ports.ScanMany(ctx, hosts, topPorts, ports.Options{
